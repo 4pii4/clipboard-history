@@ -415,6 +415,9 @@ fn handle_message(
             outstanding_request.take_if(|&mut req_id| req_id == id);
         }
         Message::LoadedImage { .. } => unreachable!(),
+        Message::MainPageLoaded { .. } => {
+            // The TUI doesn't paginate beyond the first page.
+        }
         Message::Pasted => return Ok(true),
     }
     if ui.details_requested.is_some() {

@@ -8,6 +8,7 @@ use std::{
     ffi::OsStr,
     hash::BuildHasherDefault,
     io::BufReader,
+    mem,
     str,
     sync::{
         Arc,
@@ -147,11 +148,38 @@ fn main() -> Result<(), eframe::Error> {
                             .into(),
                     )));
 
-                    if daemon
-                        && let Err(e) = maintain_single_instance(&stop, startup_token, || {
+                    // Whether the window is currently shown. On Wayland
+                    // hiding means exiting (winit can't hide a surface); on
+                    // X11 the daemon hides the window instead. Either way
+                    // the user-visible toggle works: shown → hidden,
+                    // hidden → shown.
+                    let visible = AtomicBool::new(true);
+                    let mut open = || {
+                        visible.store(true, Ordering::Relaxed);
+                        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    };
+                    let mut toggle = || {
+                        if visible.load(Ordering::Relaxed) {
+                            visible.store(false, Ordering::Relaxed);
+                            // Wayland: `Visible(false)` is a no-op and there
+                            // is no way to unmap a winit surface, so hiding
+                            // closes the window. Daemon mode cancels the
+                            // close on X11; on Wayland the process exits and
+                            // the next toggle starts a fresh instance.
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        } else {
+                            visible.store(true, Ordering::Relaxed);
                             ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                             ctx.send_viewport_cmd(ViewportCommand::Focus);
-                        })
+                        }
+                    };
+                    // The single-instance watcher must run on Wayland too:
+                    // it is what receives the toggle signal. (`daemon` only
+                    // controls whether closing hides the window — an X11
+                    // ability — not the watcher.)
+                    if let Err(e) =
+                        maintain_single_instance(&stop, startup_token, &mut open, &mut toggle)
                     {
                         let _ = response_sender.send(Message::Error(e.into()));
                     }
@@ -199,6 +227,20 @@ struct State {
 struct UiEntries {
     loaded_entries: Box<[UiEntry]>,
     search_results: Box<[UiEntry]>,
+    /// True once the main ring has been scrolled to its very end.
+    main_page_end: bool,
+    /// Set while a `LoadMainPage` request is outstanding, to avoid stacking
+    /// duplicate requests while scrolling.
+    main_load_in_flight: bool,
+    /// Measured content-space top y of each rendered row (index-aligned with
+    /// the active entry list). Rebuilt every frame for the rows that were
+    /// laid out; unknown rows use the average row height.
+    row_offsets: Vec<f32>,
+    /// Sum of measured row heights / count — the estimate for unmeasured rows.
+    avg_row_height: f32,
+    /// Whether `row_offsets` was measured against the search results (true)
+    /// or the main list (false). Switching lists invalidates the offsets.
+    offsets_for_search: bool,
 }
 
 #[derive(Default)]
@@ -217,6 +259,10 @@ struct UiState {
 
     was_focused: bool,
     skip_first_focus: bool,
+
+    /// Wall-clock time of the last periodic refresh (see live refresh in
+    /// `main_ui`).
+    last_refresh_time: f64,
 
     uri_buf: UriBuf,
 }
@@ -310,6 +356,11 @@ fn handle_message(message: Message, State { entries, ui }: &mut State, ctx: &egu
     let UiEntries {
         loaded_entries,
         search_results,
+        main_page_end,
+        main_load_in_flight,
+        row_offsets,
+        avg_row_height,
+        offsets_for_search: _,
     } = entries;
     let UiState {
         fatal_error,
@@ -323,6 +374,7 @@ fn handle_message(message: Message, State { entries, ui }: &mut State, ctx: &egu
         pending_search_token,
         was_focused: _,
         skip_first_focus: _,
+        last_refresh_time: _,
         uri_buf,
     } = ui;
 
@@ -347,9 +399,42 @@ fn handle_message(message: Message, State { entries, ui }: &mut State, ctx: &egu
         } => {
             remove_old_images(entries.iter().chain(&*search_results));
             *loaded_entries = entries;
+            *main_page_end = false;
+            *main_load_in_flight = false;
+            // The list was replaced: measured row positions are meaningless.
+            *row_offsets = Vec::new();
+            *avg_row_height = 0.;
             if highlighted_id.is_none() {
                 *highlighted_id = default_focused_id;
             }
+        }
+        Message::MainPageLoaded {
+            entries: new_entries,
+            end_of_ring,
+        } => {
+            *main_load_in_flight = false;
+            *main_page_end |= end_of_ring;
+            if new_entries.is_empty() {
+                return;
+            }
+            // De-duplicate: entries can shift while we scroll (e.g. new
+            // clipboard writes, deletes, or ring wrap-around). Drop anything
+            // we already have.
+            let existing: HashSet<_, BuildHasherDefault<FxHasher>> = loaded_entries
+                .iter()
+                .map(|UiEntry { entry, cache: _ }| entry.rai())
+                .collect();
+            let mut merged =
+                Vec::with_capacity(loaded_entries.len() + new_entries.len());
+            let mut old: Vec<UiEntry> = mem::take(loaded_entries).into();
+            let new = new_entries;
+            merged.extend(
+                new.into_vec()
+                    .into_iter()
+                    .filter(|e| !existing.contains(&e.entry.rai())),
+            );
+            merged.append(&mut old);
+            *loaded_entries = merged.into();
         }
         Message::EntryDetails { id, result } => {
             if *details_requested == Some(id) {
@@ -381,7 +466,12 @@ impl eframe::App for App {
             .input_mut(|i| i.key_pressed(Key::ArrowDown) || i.consume_key(Modifiers::CTRL, Key::J));
 
         Panel::top("search_bar")
-            .frame(Frame::side_top_panel(ui.style()).inner_margin(0.))
+            .show_separator_line(false)
+            .frame(
+                Frame::side_top_panel(ui.style())
+                    .inner_margin(0.)
+                    .stroke(Stroke::NONE),
+            )
             .show(ui, |ui| {
                 search_ui(
                     ui,
@@ -423,6 +513,7 @@ fn search_ui(
             UiEntries {
                 ref loaded_entries,
                 ref mut search_results,
+                ..
             },
         ui:
             UiState {
@@ -465,21 +556,41 @@ fn search_ui(
             SearchKind::Plain => FontId::proportional(17.75),
             SearchKind::Regex | SearchKind::Mime => FontId::monospace(16.),
         };
-        ui.add(
-            TextEdit::singleline(query)
-                .hint_text(
-                    RichText::new(match search_kind {
-                        SearchKind::Plain => "Search",
-                        SearchKind::Regex => "RegEx search",
-                        SearchKind::Mime => "Mime type search",
-                    })
-                    .font(search_font.clone()),
-                )
-                .font(search_font)
-                .desired_width(f32::INFINITY)
-                .cursor_at_end(true)
-                .frame(Frame::NONE.inner_margin(8.)),
-        )
+        let visuals = ui.visuals();
+        // Give the search box a distinct, elevated look: rounded card with
+        // an accent stroke so it stands out from the entry list.
+        let search_frame = Frame::new()
+            .fill(visuals.window_fill())
+            .corner_radius(visuals.window_corner_radius)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .stroke(Stroke::new(
+                1.,
+                visuals
+                    .widgets
+                    .noninteractive
+                    .bg_stroke
+                    .color
+                    .lerp_to_gamma(visuals.strong_text_color(), 0.35),
+            ));
+        search_frame.show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(query)
+                    .hint_text(
+                        RichText::new(match search_kind {
+                            SearchKind::Plain => "Search",
+                            SearchKind::Regex => "RegEx search",
+                            SearchKind::Mime => "Mime type search",
+                        })
+                        .weak()
+                        .font(search_font.clone()),
+                    )
+                    .font(search_font)
+                    .desired_width(f32::INFINITY)
+                    .cursor_at_end(true)
+                    .frame(Frame::NONE),
+            )
+        })
+        .inner
     };
     let mut reset = |query: &mut String| {
         remove_old_images(
@@ -567,6 +678,19 @@ fn main_ui(
             state.skip_first_focus = false;
         }
         state.was_focused = focused;
+
+        // Live refresh: while the window is open and shown, watch for new
+        // clipboard entries so the list is always current (previously the
+        // list only refreshed on focus transitions — new clipboard content
+        // copied while the window stayed open never appeared).
+        if focused && state.query.is_empty() {
+            const REFRESH_PERIOD_S: f64 = 1.0;
+            let now = ui.input(|i| i.time);
+            if now - state.last_refresh_time >= REFRESH_PERIOD_S {
+                state.last_refresh_time = now;
+                let _ = requests.send(Command::LoadFirstPage);
+            }
+        }
     }
 
     if let Some(ref e) = state.fatal_error {
@@ -621,37 +745,168 @@ fn main_ui(
 
     let mut fast_paste_buffer = ArrayVec::<_, 10>::new_const();
     let starting_height = ui.min_rect().min.y;
+    let is_searching = !state.query.is_empty();
+    let n_entries = active_entries!(entries, state).len();
 
-    ScrollArea::vertical().show(ui, |ui| {
+    // The offsets array is indexed against whichever list is active; when
+    // switching between the main list and search results the measurements
+    // belong to a different list, so start over.
+    if entries.offsets_for_search != is_searching {
+        entries.row_offsets.clear();
+        entries.offsets_for_search = is_searching;
+    }
+    // Resize the measured-row bookkeeping to match the entry list.
+    if entries.row_offsets.len() != n_entries {
+        entries.row_offsets.resize(n_entries, -1.);
+    }
+
+    let scroll_output = ScrollArea::vertical().show_viewport(ui, |ui, viewport| {
         let try_popup = ui.input(|input| input.key_pressed(Key::Space))
             && ui.memory(|mem| mem.focused().is_none());
         let usable_height_for_popup = ui.available_size().y - starting_height;
 
-        let mut prev_was_favorites = false;
-        for (i, entry) in active_entries!(entries, state).iter().enumerate() {
-            let next_was_favorites = entry.entry.ring() == RingKind::Favorites;
-            if prev_was_favorites && !next_was_favorites {
-                ui.separator();
+        let visible_entries = active_entries!(entries, state);
+        // Snapshot the measurement state so the closures below can read it
+        // freely; measurements taken this frame are written back after the
+        // rendering scope returns (no aliasing with `visible_entries`).
+        let offsets_snapshot: Vec<f32> = entries.row_offsets.clone();
+        let avg_row_height = entries.avg_row_height;
+        // Fallback height for rows never laid out yet. A sane default keeps
+        // the very first frame (nothing measured) from collapsing to zero.
+        const DEFAULT_ROW_HEIGHT: f32 = 30.;
+        let est_row_height = if avg_row_height > 1. {
+            avg_row_height
+        } else {
+            DEFAULT_ROW_HEIGHT
+        };
+        let row_offset = move |i: usize| -> f32 {
+            let off = offsets_snapshot.get(i).copied().unwrap_or(-1.);
+            if off >= 0. {
+                off
+            } else {
+                est_row_height * i as f32
             }
-            prev_was_favorites = next_was_favorites;
+        };
 
-            entry_ui(
-                ui,
-                entry,
-                entries,
-                state,
-                requests,
-                refresh,
-                try_scroll,
-                try_popup,
-                no_popups_open,
-                usable_height_for_popup,
-                i,
-                starting_height,
-                &mut fast_paste_buffer,
-            );
+        // --- Virtualized rendering: only lay out rows that can intersect
+        // the viewport (plus overscan on both sides), skipping the space of
+        // everything else. Keeps the UI fast at any scroll depth.
+        const OVERSCAN: f32 = 900.;
+        let y_top = (viewport.min.y - OVERSCAN).max(0.);
+        let y_bottom = viewport.max.y + OVERSCAN;
+
+        // First row that could intersect y_top (its top is at most one row
+        // height above the window start).
+        let first_visible = (0..visible_entries.len())
+            .find(|&i| row_offset(i) > y_top)
+            .unwrap_or(visible_entries.len())
+            .saturating_sub(1);
+        // First row fully below y_bottom.
+        let last_visible = (first_visible..visible_entries.len())
+            .find(|&i| row_offset(i) > y_bottom)
+            .unwrap_or(visible_entries.len());
+
+        // Declare the full content height so the scrollbar reflects
+        // everything (measured + estimated).
+        let est_total_height = if visible_entries.is_empty() {
+            0.
+        } else {
+            row_offset(visible_entries.len() - 1) + est_row_height
+        };
+        ui.set_min_height(est_total_height);
+
+        // Render the visible band inside a child Ui positioned at its
+        // content-space y (the `show_rows` trick): the child's cursor
+        // starts exactly where the band begins, so row positions are
+        // independent of what is culled.
+        let band_top = row_offset(first_visible);
+        let content_bottom = row_offset(visible_entries.len());
+        let band_height = (y_bottom - band_top).max(0.);
+        let band_rect = egui::Rect::from_min_size(
+            Pos2::new(ui.max_rect().left(), ui.max_rect().top() + band_top),
+            egui::Vec2::new(ui.max_rect().width(), band_height),
+        );
+        // The screen y of content-space 0 — needed to convert measured
+        // (screen-space) row positions back to content space.
+        let content_origin_y = ui.max_rect().top();
+        ui.skip_ahead_auto_ids(first_visible);
+        let mut measured_rows: Vec<(usize, f32)> = Vec::new();
+        ui.scope_builder(egui::UiBuilder::new().max_rect(band_rect), |ui| {
+            let mut prev_was_favorites = false;
+            for (i, entry) in visible_entries
+                .iter()
+                .enumerate()
+                .take(last_visible)
+                .skip(first_visible)
+            {
+                let next_was_favorites = entry.entry.ring() == RingKind::Favorites;
+                if i > 0 {
+                    if prev_was_favorites && !next_was_favorites {
+                        ui.add(egui::Separator::default().spacing(12.));
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(ui.max_rect().left() + 8., ui.min_rect().min.y - 1.),
+                                Pos2::new(ui.max_rect().right() - 8., ui.min_rect().min.y - 1.),
+                            ],
+                            Stroke::new(2., ui.visuals().strong_text_color()),
+                        );
+                    } else {
+                        ui.separator();
+                    }
+                }
+                prev_was_favorites = next_was_favorites;
+
+                let top = ui.next_widget_position().y;
+                entry_ui(
+                    ui,
+                    entry,
+                    entries,
+                    state,
+                    requests,
+                    refresh,
+                    try_scroll,
+                    try_popup,
+                    no_popups_open,
+                    usable_height_for_popup,
+                    i,
+                    starting_height,
+                    &mut fast_paste_buffer,
+                );
+                measured_rows.push((i, top - content_origin_y));
+            }
+        });
+        // Apply this frame's measurements (content-space row tops).
+        let mut measured_total = 0.;
+        let mut previous_top: Option<f32> = None;
+        for &(i, top) in &measured_rows {
+            if let Some(prev) = previous_top {
+                measured_total += top - prev;
+            }
+            previous_top = Some(top);
+            entries.row_offsets[i] = top;
         }
+        if measured_rows.len() > 1 {
+            entries.avg_row_height = measured_total / (measured_rows.len() - 1) as f32;
+        }
+
+        // --- Infinite scroll: approaching the bottom of loaded content
+        // with more ring left → ask for the next page.
+        content_bottom - viewport.max.y < viewport.height() + OVERSCAN
     });
+
+    // Sending commands inside the scroll closure can re-enter UI state
+    // mid-frame; do it out here instead.
+    let need_more = scroll_output.inner;
+    if need_more && !is_searching && !entries.main_page_end && !entries.main_load_in_flight {
+        entries.main_load_in_flight = true;
+        let after = entries
+            .loaded_entries
+            .iter()
+            .filter(|e| e.entry.ring() == RingKind::Main)
+            .next_back()
+            .map(|e| e.entry.rai());
+        let _ = requests.send(Command::LoadMainPage { after, count: 100 });
+    }
 
     if let Some(&id) = ui
         .input_mut(|input| {
@@ -717,7 +972,8 @@ fn entry_ui(
                 text: one_liner.to_string(),
                 break_on_newline: false,
                 wrap: egui::text::TextWrapping {
-                    max_rows: 1,
+                    max_rows: usize::MAX,
+                    max_width: f32::INFINITY,
                     break_anywhere: true,
                     ..Default::default()
                 },
@@ -763,7 +1019,7 @@ fn entry_ui(
                 },
                 ..LayoutJob::default()
             };
-            response!(Label::new(job).selectable(false))
+            response!(Label::new(job).wrap_mode(egui::TextWrapMode::Wrap).selectable(false))
         }
         UiEntryCache::Image => response!(
             Image::new(state.uri_buf.format(entry.entry.id()).to_owned())
@@ -815,7 +1071,56 @@ fn row_ui(
 
     let frame_data = Frame::default().inner_margin(5.);
     let mut frame = frame_data.begin(ui);
-    frame.content_ui.add(widget);
+    frame.content_ui.horizontal(|row| {
+        row.add(
+            egui::Label::new(
+                if entry.ring() == RingKind::Favorites {
+                    RichText::new("\u{1F4CC}")
+                } else {
+                    RichText::new(format!("{index:>3}")).monospace().weak().size(15.)
+                },
+            )
+            .selectable(false),
+        );
+        row.add_space(6.);
+        row.add(widget);
+    });
+
+    // Hover pin/unpin toggle on the right edge of each row.
+    if ui.ui_contains_pointer()
+        && frame
+            .content_ui
+            .min_rect()
+            .contains(ui.input(|i| i.pointer.hover_pos()).unwrap_or_default())
+    {
+        let mut toggle_pin = |ui: &mut Ui, pin: bool| {
+            let label = if pin { "Unpin" } else { "Pin" };
+            if ui
+                .small_button(RichText::new(label).small())
+                .on_hover_text("Pinned items survive history pruning")
+                .clicked()
+            {
+                let _ = requests.send(if pin {
+                    Command::Unfavorite(entry_id)
+                } else {
+                    Command::Favorite(entry_id)
+                });
+                refresh(state);
+            }
+        };
+        egui::Area::new(ui.next_auto_id())
+            .fixed_pos(frame.content_ui.min_rect().right_top() + Vec2::new(-58., 2.))
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::new()
+                    .fill(ui.visuals().panel_fill)
+                    .corner_radius(4.)
+                    .show(ui, |ui| {
+                        ui.set_min_width(50.);
+                        toggle_pin(ui, entry.ring() == RingKind::Favorites);
+                    });
+            });
+    }
     frame
         .content_ui
         .set_min_width(frame.content_ui.available_width());
@@ -866,12 +1171,12 @@ fn row_ui(
 
             match entry.ring() {
                 RingKind::Favorites => {
-                    if ui.button("Unfavorite").clicked() {
+                    if ui.button("Unpin").clicked() {
                         run(ui, Command::Unfavorite(entry_id));
                     }
                 }
                 RingKind::Main => {
-                    if ui.button("Favorite").clicked() {
+                    if ui.button("Pin").clicked() {
                         run(ui, Command::Favorite(entry_id));
                     }
                 }

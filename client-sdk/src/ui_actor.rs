@@ -20,7 +20,7 @@ use rustix::net::SocketAddrUnix;
 use thiserror::Error;
 
 use crate::{
-    ClientError, DatabaseReader, Entry, EntryReader, Kind,
+    ClientError, DatabaseReader, Entry, EntryReader, Kind, RingReader,
     api::{
         MoveToFrontRequest, RemoveRequest, connect_to_paste_server, connect_to_server,
         send_paste_buffer,
@@ -81,6 +81,13 @@ mod error_stack_compat {
 #[derive(Debug)]
 pub enum Command {
     LoadFirstPage,
+    /// Load the next `count` main-ring entries older than the given
+    /// entry id (ring index). `None` continues from the oldest entry
+    /// currently known by the UI.
+    LoadMainPage {
+        after: Option<RingAndIndex>,
+        count: usize,
+    },
     GetDetails {
         id: u64,
         with_text: bool,
@@ -112,6 +119,10 @@ pub enum Message {
     LoadedFirstPage {
         entries: Box<[UiEntry]>,
         default_focused_id: Option<u64>,
+    },
+    MainPageLoaded {
+        entries: Box<[UiEntry]>,
+        end_of_ring: bool,
     },
     EntryDetails {
         id: u64,
@@ -289,6 +300,58 @@ fn handle_command<E>(
                 },
             }))
         }
+        Command::LoadMainPage { after, count } => {
+            shitty_refresh(database);
+
+            // The oldest main entry: walking the reader backwards from the
+            // write head yields newest → oldest, so the last item is the
+            // true tail of the ring. (The ring is circular: `prev_entry` of
+            // the write head is the NEWEST entry, not the oldest.)
+            let oldest_index = database.main().next_back().map(|e| e.rai().index());
+            let ring = database.main_ring_mut();
+            let write_head = ring.write_head();
+            let count = count.clamp(1, 1000);
+            let mut entries = Vec::with_capacity(count);
+
+            match after {
+                // `from_id(.., start).rev()` yields `prev_entry(start)` first,
+                // i.e. the entries strictly older than `start` — exactly the
+                // page following the entry the UI last has loaded.
+                Some(rai) => {
+                    let len = ring.len();
+                    let start = min(rai.index(), len.saturating_sub(1));
+                    let mut iter =
+                        RingReader::from_id(ring, RingKind::Main, write_head, start).rev();
+                    // The ring is circular: without a stop condition we'd
+                    // wrap around and re-serve the newest entries. Stop when
+                    // we serve the oldest entry.
+                    for _ in 0..count {
+                        match iter.next() {
+                            Some(entry) => {
+                                entries.push(ui_entry(entry, reader, None));
+                                if Some(entry.rai().index()) == oldest_index {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                }
+                None => {
+                    for entry in database.main().rev().take(count) {
+                        entries.push(ui_entry(entry, reader, None));
+                    }
+                }
+            }
+            let end_of_ring = entries.len() < count
+                || entries
+                    .last()
+                    .is_some_and(|e| Some(e.entry.rai().index()) == oldest_index);
+            Ok(Some(Message::MainPageLoaded {
+                entries: entries.into(),
+                end_of_ring,
+            }))
+        }
         Command::GetDetails { id, with_text } => {
             let mut run = || {
                 let entry = unsafe { database.get(id)? };
@@ -414,7 +477,10 @@ pub fn ui_entry_(
     } else {
         loaded
     };
-    let suffix_free = &prefix_free[..min(prefix_free.len(), 250)];
+    // The one-liner feeds the list rows. It used to be capped at 250 bytes
+    // (rows were one line); now that rows wrap, keep a generous preview so
+    // clipboard text is fully readable in the list without loading details.
+    let suffix_free = &prefix_free[..min(prefix_free.len(), 10_000)];
 
     match str::from_utf8(suffix_free) {
         Ok(s) => Some(s),
