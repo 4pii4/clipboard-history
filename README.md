@@ -36,11 +36,18 @@ A detailed technical breakdown of the project is available at https://alexsaveau
 > Note: Ringboard is Linux-only and requires a relatively recent Kernel (6+).
 
 The easiest way to get going is to
-[install cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html) and then run the
-installation script for systemd:
+[install rustup](https://rustup.rs) and then run the one-shot installer from a checkout:
 
 ```sh
-curl -s https://raw.githubusercontent.com/SUPERCILEX/clipboard-history/master/install-with-cargo-systemd.sh | bash
+git clone https://github.com/4pii4/clipboard-history
+cd clipboard-history
+./install.sh            # add --hotkey 'Meta+`' to hint the toggle keybinding
+```
+
+Alternatively, install the published crates and fetch the systemd units from the web:
+
+```sh
+curl -s https://raw.githubusercontent.com/4pii4/clipboard-history/master/install-with-cargo-systemd.sh | bash
 ```
 
 Additionally, consider using https://github.com/nabijaczleweli/cargo-update to update your cargo
@@ -56,7 +63,7 @@ You'll need the server, an X11 or Wayland clipboard watcher, and a way to view y
 
 1. Install the server from source with
    `cargo install clipboard-history-server --no-default-features --features systemd` or download a
-   [prebuilt binary](https://github.com/SUPERCILEX/clipboard-history/releases/latest).
+   [prebuilt binary](https://github.com/4pii4/clipboard-history/releases/latest).
 2. Determine whether you are using Wayland or X11 with `bash -c 'echo $XDG_SESSION_TYPE'`:
    1. If on Wayland, install from source with
       `cargo install clipboard-history-wayland --no-default-features` (prebuild binaries are also
@@ -86,7 +93,7 @@ You'll need to start the Ringboard server and X11/Wayland clipboard watcher on b
 Run
 
 ```sh
-curl -s https://raw.githubusercontent.com/SUPERCILEX/clipboard-history/master/uninstall.sh | bash
+curl -s https://raw.githubusercontent.com/4pii4/clipboard-history/master/uninstall.sh | bash
 ```
 
 ## Migrating from existing clipboard managers

@@ -544,7 +544,7 @@ fn main() -> Result<(), Report<Wrapper>> {
             CliError::Toml(e) => Report::new(e).change_context(wrapper),
             CliError::Regex(e) => Report::new(e).change_context(wrapper),
             CliError::InternalSearchError => Report::new(wrapper).attach(
-                "Please report this bug at https://github.com/SUPERCILEX/clipboard-history/issues/new",
+                "Please report this bug at https://github.com/4pii4/clipboard-history/issues/new",
             ),
         }
     })

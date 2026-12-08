@@ -15,7 +15,7 @@ members = [
 version = "0.17.0"
 authors = ["Alex Saveau <saveau.alexandre@gmail.com>"]
 edition = "2024"
-repository = "https://github.com/SUPERCILEX/clipboard-history"
+repository = "https://github.com/4pii4/clipboard-history"
 license = "Apache-2.0"
 
 [package]

@@ -1,6 +1,6 @@
 [Unit]
 Description=Ringboard server
-Documentation=https://github.com/SUPERCILEX/clipboard-history
+Documentation=https://github.com/4pii4/clipboard-history
 After=multi-user.target
 
 [Service]

@@ -73,7 +73,7 @@ fn into_report(cli_err: CliError) -> Report<[Wrapper]> {
             report
         }
         CliError::Internal { context } => Report::new(wrapper).attach(context).attach(
-            "Please report this bug at https://github.com/SUPERCILEX/clipboard-history/issues/new",
+            "Please report this bug at https://github.com/4pii4/clipboard-history/issues/new",
         ).expand(),
     }
 }

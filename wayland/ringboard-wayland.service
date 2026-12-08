@@ -1,6 +1,6 @@
 [Unit]
 Description=Wayland Ringboard clipboard listener
-Documentation=https://github.com/SUPERCILEX/clipboard-history
+Documentation=https://github.com/4pii4/clipboard-history
 Requires=ringboard-server.service
 After=ringboard-server.service
 PartOf=graphical-session.target
