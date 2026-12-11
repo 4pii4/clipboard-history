@@ -78,14 +78,24 @@ systemctl --user disable --now ringboard-x11.service 2>/dev/null || true
 systemctl --user enable --now "ringboard-${XDG_SESSION_TYPE:-wayland}.service"
 
 if [[ $SKIP_HOTKEY -eq 0 ]]; then
-    echo "==> Desktop shortcut hint: $HOTKEY"
-    # Declare the shortcut on the desktop file so KDE's shortcut settings
-    # (System Settings > Shortcuts) list it; binding it there is one click.
-    sed -i '/^X-KDE-Shortcuts=/d' "$HOME/.local/share/applications/ringboard-egui.desktop"
-    echo "X-KDE-Shortcuts=$HOTKEY" >> "$HOME/.local/share/applications/ringboard-egui.desktop"
+    echo "==> Wiring toggle hotkey: $HOTKEY"
+    DESKTOP_FILE="$HOME/.local/share/applications/ringboard-egui.desktop"
+    # Declare the shortcut on the desktop file so KDE picks it up as a
+    # command shortcut (this is what makes it appear in kglobalaccel).
+    sed -i '/^X-KDE-Shortcuts=/d; /^X-KDE-GlobalAccel-CommandShortcut=/d' "$DESKTOP_FILE"
+    printf 'X-KDE-GlobalAccel-CommandShortcut=true\nX-KDE-Shortcuts=%s\n' "$HOTKEY" >> "$DESKTOP_FILE"
+    # Mirror it in kglobalshortcutsrc (editing this file alone does nothing
+    # until kglobalaccel reloads it — kbuildsycoca's databaseChanged signal
+    # plus a kglobalaccel restart make it take).
+    KGSRC="$HOME/.config/kglobalshortcutsrc"
+    mkdir -p "$HOME/.config"
+    sed -i '/^\[services\]\[ringboard-egui.desktop\]/,/^$/{/^_launch=/d}' "$KGSRC" 2>/dev/null || true
+    printf '\n[services][ringboard-egui.desktop]\n_launch=%s\n' "$HOTKEY" >> "$KGSRC"
     kbuildsycoca6 --noincremental 2>/dev/null || true
-    echo "    If it is not active yet, open System Settings > Shortcuts and"
-    echo "    bind 'Ringboard' to $HOTKEY (it runs: ringboard-egui toggle)."
+    if pgrep -x kglobalaccel >/dev/null; then
+        pkill -x kglobalaccel   # respawns (D-Bus-activatable) and re-reads
+    fi
+    echo "    Bound: $HOTKEY runs ringboard-egui toggle (show ⇄ hide)."
 fi
 
 echo
